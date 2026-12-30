@@ -3,7 +3,7 @@ name = "wechat-mp-sdk"
 version = "0.3.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.70"
+rust-version = "1.85"
 
 description = "WeChat Mini Program SDK for Rust"
 readme = "README.md"

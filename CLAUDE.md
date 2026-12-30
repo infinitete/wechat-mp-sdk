@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`wechat-mp-sdk` — 微信小程序服务端 SDK for Rust (library crate, edition 2021, MSRV 1.70)。
+`wechat-mp-sdk` — 微信小程序服务端 SDK for Rust (library crate, edition 2021, MSRV 1.85)。
 
 ## Common Commands
 

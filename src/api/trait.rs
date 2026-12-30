@@ -78,7 +78,7 @@ impl WechatContext {
     ) -> Result<reqwest::Response, WechatError> {
         let token = self.token_manager.get_token().await?;
         let authed_path = WechatClient::append_access_token(path, &token);
-        let url = format!("{}{}", self.client.base_url(), &authed_path);
+        let url = format!("{}{}", self.client.base_url(), authed_path);
         let request = self.client.http().post(&url).json(body).build()?;
         Ok(self.client.send_request(request).await?)
     }

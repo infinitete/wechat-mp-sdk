@@ -1,6 +1,6 @@
 # AGENTS.md — wechat-mp-sdk
 
-WeChat Mini Program server SDK for Rust. Library crate, edition 2021, MSRV 1.70.
+WeChat Mini Program server SDK for Rust. Library crate, edition 2021, MSRV 1.85.
 Covers **128 endpoints** across 24 API categories.
 
 ---

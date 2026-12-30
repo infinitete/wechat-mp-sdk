@@ -165,10 +165,9 @@ impl Clone for WechatError {
     fn clone(&self) -> Self {
         match self {
             WechatError::Http(e) => WechatError::Http(e.clone()),
-            WechatError::Json(e) => WechatError::Json(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
-            ))),
+            WechatError::Json(e) => {
+                WechatError::Json(serde_json::Error::io(std::io::Error::other(e.to_string())))
+            }
             WechatError::Api { code, message } => WechatError::Api {
                 code: *code,
                 message: message.clone(),
