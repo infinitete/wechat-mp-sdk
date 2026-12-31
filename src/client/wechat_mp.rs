@@ -1192,13 +1192,20 @@ impl WechatMp {
 
     // Crypto API
 
+    /// Decrypt WeChat encrypted user data and verify that its watermark
+    /// matches this client's AppID.
+    ///
+    /// Callers should additionally check `data.watermark` freshness with
+    /// `Watermark::verify_timestamp_freshness` to prevent replay attacks.
     pub fn decrypt_user_data(
         &self,
         session_key: &SessionKey,
         encrypted_data: &str,
         iv: &str,
     ) -> Result<DecryptedUserData, WechatError> {
-        decrypt_user_data(session_key.as_str(), encrypted_data, iv)
+        let data = decrypt_user_data(session_key.as_str(), encrypted_data, iv)?;
+        verify_watermark(&data, self.appid.as_str())?;
+        Ok(data)
     }
 
     pub fn verify_watermark(&self, data: &DecryptedUserData) -> Result<(), WechatError> {

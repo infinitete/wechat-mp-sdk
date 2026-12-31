@@ -40,11 +40,25 @@ fn test_login_response_error() {
 }
 
 #[test]
-fn test_login_response_empty_openid() {
+fn test_login_response_empty_openid_is_not_success() {
     let json = r#"{"openid":"","session_key":"","errcode":0,"errmsg":""}"#;
     let response: LoginResponse = serde_json::from_str(json).unwrap();
-    assert!(response.is_success());
+    assert!(!response.is_success());
     assert!(response.openid.is_empty());
+}
+
+#[test]
+fn test_login_response_missing_identity_is_not_success() {
+    let json = r#"{"errcode":0,"errmsg":""}"#;
+    let response: LoginResponse = serde_json::from_str(json).unwrap();
+    assert!(!response.is_success());
+}
+
+#[test]
+fn test_login_response_without_errcode_is_success() {
+    let json = r#"{"openid":"oXXX","session_key":"abc=="}"#;
+    let response: LoginResponse = serde_json::from_str(json).unwrap();
+    assert!(response.is_success());
 }
 
 #[test]

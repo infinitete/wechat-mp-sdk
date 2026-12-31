@@ -49,8 +49,8 @@
 //!     println!("OpenID: {}", session.openid);
 //!
 //!     // Get phone number
-//!     let phone = wechat.get_phone_number("code_from_getPhoneNumber").await?;
-//!     println!("Phone: {}", phone.phone_info.phone_number);
+//!     let _phone = wechat.get_phone_number("code_from_getPhoneNumber").await?;
+//!     // Phone numbers are user PII; never print or log them.
 //!
 //!     Ok(())
 //! }

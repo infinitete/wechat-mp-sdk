@@ -2,8 +2,7 @@
 //!
 //! Provides HTTP client wrapper for WeChat API calls.
 
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client, Url};
 use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::pin::Pin;
@@ -14,10 +13,82 @@ use tower::Service;
 
 use crate::error::{HttpError, WechatError};
 use crate::types::{AppId, AppSecret};
+use crate::utils::{append_access_token_to_path, redact_url_str};
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.weixin.qq.com";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub(crate) const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Validate the configured API base URL.
+///
+/// Credentials are sent in query/body, so plaintext HTTP is rejected except
+/// for loopback addresses used by local tests and mock servers.
+pub(crate) fn validate_base_url(base_url: &str) -> Result<(), WechatError> {
+    let parsed = Url::parse(base_url)
+        .map_err(|e| WechatError::Config(format!("invalid base_url: {}", e)))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| WechatError::Config("base_url must include a host".to_string()))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WechatError::Config(
+            "base_url must not contain credentials".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(WechatError::Config(
+            "base_url must not contain query or fragment".to_string(),
+        ));
+    }
+
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) => Ok(()),
+        "http" => Err(WechatError::Config(
+            "base_url must use https:// (http:// is only allowed for localhost)".to_string(),
+        )),
+        scheme => Err(WechatError::Config(format!(
+            "base_url must use https://, got scheme: {}",
+            scheme
+        ))),
+    }
+}
+
+const MAX_REDIRECTS: usize = 10;
+
+fn is_within_redirect_limit(previous_count: usize) -> bool {
+    previous_count <= MAX_REDIRECTS
+}
+
+fn is_same_origin(previous: &Url, next: &Url) -> bool {
+    previous.scheme() == next.scheme()
+        && previous.host_str() == next.host_str()
+        && previous.port_or_known_default() == next.port_or_known_default()
+}
+
+fn safe_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if !is_within_redirect_limit(attempt.previous().len()) {
+            return attempt.error("too many redirects");
+        }
+        let Some(previous) = attempt.previous().last() else {
+            return attempt.error("missing redirect origin");
+        };
+        if !is_same_origin(previous, attempt.url()) {
+            return attempt.error("refusing cross-origin or downgrade redirect");
+        }
+        attempt.follow()
+    })
+}
 
 type MiddlewareFuture =
     Pin<Box<dyn Future<Output = Result<reqwest::Response, reqwest::Error>> + Send>>;
@@ -40,7 +111,7 @@ impl std::fmt::Debug for WechatClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WechatClient")
             .field("appid", &self.appid)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_str(&self.base_url))
             .field(
                 "middleware_executor",
                 &self.middleware_executor.as_ref().map(|_| ".."),
@@ -71,14 +142,7 @@ impl WechatClient {
     }
 
     pub(crate) fn append_access_token(path: &str, access_token: &str) -> String {
-        let encoded = utf8_percent_encode(access_token, NON_ALPHANUMERIC);
-
-        if path.contains("access_token={}") {
-            return path.replacen("access_token={}", &format!("access_token={encoded}"), 1);
-        }
-
-        let separator = if path.contains('?') { '&' } else { '?' };
-        format!("{path}{separator}access_token={encoded}")
+        append_access_token_to_path(path, access_token)
     }
 
     /// Returns the underlying [`reqwest::Client`] for raw HTTP requests.
@@ -215,13 +279,24 @@ impl Service<reqwest::Request> for WechatClient {
 ///     Ok(())
 /// }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct WechatClientBuilder {
     appid: Option<AppId>,
     secret: Option<AppSecret>,
     base_url: Option<String>,
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for WechatClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WechatClientBuilder")
+            .field("appid", &self.appid)
+            .field("base_url", &self.base_url.as_deref().map(redact_url_str))
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WechatClientBuilder {
@@ -264,7 +339,7 @@ impl WechatClientBuilder {
     /// Build the WechatClient
     ///
     /// # Errors
-    /// Returns an error if appid or secret is not set
+    /// Returns an error if appid or secret is not set, or if `base_url` is invalid.
     pub fn build(self) -> Result<WechatClient, WechatError> {
         let appid = self
             .appid
@@ -276,6 +351,7 @@ impl WechatClientBuilder {
         let base_url = self
             .base_url
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        validate_base_url(&base_url)?;
 
         let timeout = self
             .timeout
@@ -287,6 +363,8 @@ impl WechatClientBuilder {
         let client = Client::builder()
             .timeout(timeout)
             .connect_timeout(connect_timeout)
+            .redirect(safe_redirect_policy())
+            .referer(false)
             .build()?;
 
         Ok(WechatClient {
@@ -369,5 +447,80 @@ mod tests {
         let result = WechatClient::builder().appid(appid).build();
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_base_url_allows_https_and_loopback_http() {
+        assert!(validate_base_url("https://api.weixin.qq.com").is_ok());
+        assert!(validate_base_url("http://localhost:8080").is_ok());
+        assert!(validate_base_url("http://127.0.0.1:18234").is_ok());
+        assert!(validate_base_url("http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn test_validate_base_url_rejects_unsafe_urls() {
+        for url in [
+            "http://api.weixin.qq.com",
+            "ftp://api.weixin.qq.com",
+            "file:///etc/passwd",
+            "https://user:pass@api.weixin.qq.com",
+            "https://api.weixin.qq.com?secret=1",
+            "https://api.weixin.qq.com/#frag",
+            "not-a-url",
+        ] {
+            assert!(validate_base_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_redirect_allowed_only_same_origin() {
+        let previous = Url::parse("https://api.weixin.qq.com/cgi-bin/token").unwrap();
+
+        assert!(is_same_origin(
+            &previous,
+            &Url::parse("https://api.weixin.qq.com/other").unwrap()
+        ));
+        assert!(is_same_origin(
+            &previous,
+            &Url::parse("https://api.weixin.qq.com:443/other").unwrap()
+        ));
+        assert!(!is_same_origin(
+            &previous,
+            &Url::parse("https://evil.example.com/other").unwrap()
+        ));
+        assert!(!is_same_origin(
+            &previous,
+            &Url::parse("http://api.weixin.qq.com/other").unwrap()
+        ));
+        assert!(!is_same_origin(
+            &previous,
+            &Url::parse("https://api.weixin.qq.com:8443/other").unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_builder_debug_redacts_base_url_userinfo_and_query() {
+        let debug = format!(
+            "{:?}",
+            WechatClient::builder()
+                .base_url("https://user:supersecret@api.weixin.qq.com?secret=query-secret#frag")
+        );
+        assert!(!debug.contains("supersecret"));
+        assert!(!debug.contains("query-secret"));
+        assert!(!debug.contains("frag"));
+        assert!(debug.contains("api.weixin.qq.com"));
+
+        let debug = format!(
+            "{:?}",
+            WechatClient::builder().base_url("mailto:user:secret@example.com")
+        );
+        assert!(!debug.contains("secret"));
+        assert!(debug.contains("[invalid-url]"));
+    }
+
+    #[test]
+    fn test_redirect_limit() {
+        assert!(is_within_redirect_limit(MAX_REDIRECTS));
+        assert!(!is_within_redirect_limit(MAX_REDIRECTS + 1));
     }
 }

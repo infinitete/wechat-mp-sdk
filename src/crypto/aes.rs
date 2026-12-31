@@ -1,5 +1,7 @@
 //! AES-128-CBC decryption for WeChat encrypted user data
 
+use std::fmt;
+
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use aes::Aes128;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -8,12 +10,18 @@ use cbc::Decryptor;
 
 use crate::error::WechatError;
 use crate::types::Watermark;
+use crate::utils::REDACTED;
 
 type Aes128CbcDecryptor = Decryptor<Aes128>;
 
+const MAX_SESSION_KEY_B64_LEN: usize = 128;
+const MAX_IV_B64_LEN: usize = 128;
+const MAX_ENCRYPTED_DATA_B64_LEN: usize = 1024 * 1024;
+const DECRYPTION_ERROR: &str = "Decryption failed";
+
 /// Decrypted user data with watermark
 #[non_exhaustive]
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 pub struct DecryptedUserData {
     /// Sensitive user data fields vary by scenario
     /// Common fields include: openId, unionId, nickName, gender, etc.
@@ -21,6 +29,15 @@ pub struct DecryptedUserData {
     pub data: serde_json::Value,
     /// Watermark for verification
     pub watermark: Watermark,
+}
+
+impl fmt::Debug for DecryptedUserData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptedUserData")
+            .field("data", &REDACTED)
+            .field("watermark", &self.watermark)
+            .finish()
+    }
 }
 
 impl DecryptedUserData {
@@ -83,6 +100,26 @@ pub fn decrypt_user_data(
     encrypted_data: &str,
     iv: &str,
 ) -> Result<DecryptedUserData, WechatError> {
+    // Bound attacker-controlled inputs before allocating decoded buffers.
+    if session_key.len() > MAX_SESSION_KEY_B64_LEN {
+        return Err(WechatError::Crypto(format!(
+            "Invalid session_key length: max {} bytes",
+            MAX_SESSION_KEY_B64_LEN
+        )));
+    }
+    if iv.len() > MAX_IV_B64_LEN {
+        return Err(WechatError::Crypto(format!(
+            "Invalid IV length: max {} bytes",
+            MAX_IV_B64_LEN
+        )));
+    }
+    if encrypted_data.len() > MAX_ENCRYPTED_DATA_B64_LEN {
+        return Err(WechatError::Crypto(format!(
+            "Invalid encrypted_data length: max {} bytes",
+            MAX_ENCRYPTED_DATA_B64_LEN
+        )));
+    }
+
     // Decode base64
     let key = BASE64
         .decode(session_key)
@@ -95,6 +132,11 @@ pub fn decrypt_user_data(
     let iv_bytes = BASE64
         .decode(iv)
         .map_err(|e| WechatError::Crypto(format!("Invalid iv: {}", e)))?;
+
+    // AES-CBC ciphertext must be non-empty and block-aligned.
+    if encrypted.is_empty() || encrypted.len() % 16 != 0 {
+        return Err(WechatError::Crypto(DECRYPTION_ERROR.to_string()));
+    }
 
     // Validate key length (16 bytes for AES-128)
     if key.len() != 16 {
@@ -115,18 +157,19 @@ pub fn decrypt_user_data(
     // Create decryptor
     let decryptor = Aes128CbcDecryptor::new(key.as_slice().into(), iv_bytes.as_slice().into());
 
-    // Decrypt with PKCS7 padding
+    // Decrypt with PKCS7 padding.
+    // Use one uniform error for padding, UTF-8, and JSON failures so callers
+    // cannot distinguish valid padding from invalid plaintext (padding oracle).
     let mut buffer = encrypted;
     let decrypted = decryptor
         .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-        .map_err(|e| WechatError::Crypto(format!("Decryption failed: {:?}", e)))?;
+        .map_err(|_| WechatError::Crypto(DECRYPTION_ERROR.to_string()))?;
 
-    // Parse as JSON
     let json_str = std::str::from_utf8(decrypted)
-        .map_err(|e| WechatError::Crypto(format!("Invalid UTF-8: {}", e)))?;
+        .map_err(|_| WechatError::Crypto(DECRYPTION_ERROR.to_string()))?;
 
     let user_data: DecryptedUserData = serde_json::from_str(json_str)
-        .map_err(|e| WechatError::Crypto(format!("Invalid JSON: {}", e)))?;
+        .map_err(|_| WechatError::Crypto(DECRYPTION_ERROR.to_string()))?;
 
     Ok(user_data)
 }

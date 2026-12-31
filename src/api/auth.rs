@@ -8,11 +8,20 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::api::r#trait::{WechatApi, WechatContext};
-use crate::error::WechatError;
+use crate::error::{HttpError, WechatError};
+use crate::utils::REDACTED;
+
+fn has_identity_fields(openid: &str, session_key: &str) -> bool {
+    !openid.trim().is_empty() && !session_key.trim().is_empty()
+}
+
+fn decode_error(message: impl Into<String>) -> WechatError {
+    WechatError::Http(HttpError::Decode(message.into()))
+}
 
 /// Login response from code2Session API
 #[non_exhaustive]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct LoginResponse {
     /// User's unique ID under the Mini Program
     #[serde(default)]
@@ -29,6 +38,18 @@ pub struct LoginResponse {
     /// Error message
     #[serde(default)]
     pub(crate) errmsg: String,
+}
+
+impl fmt::Debug for LoginResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginResponse")
+            .field("openid", &self.openid)
+            .field("session_key", &REDACTED)
+            .field("unionid", &self.unionid)
+            .field("errcode", &self.errcode)
+            .field("errmsg", &self.errmsg)
+            .finish()
+    }
 }
 
 impl LoginResponse {
@@ -49,9 +70,12 @@ impl LoginResponse {
         }
     }
 
-    /// Check if the response indicates success
+    /// Check if the response indicates success.
+    ///
+    /// A successful login must carry both an `openid` and a `session_key`;
+    /// an explicit `errcode == 0` with empty identity fields is treated as failure.
     pub fn is_success(&self) -> bool {
-        self.errcode == 0
+        self.errcode == 0 && has_identity_fields(&self.openid, &self.session_key)
     }
 
     pub fn errcode(&self) -> i32 {
@@ -76,7 +100,7 @@ impl fmt::Debug for StableAccessTokenRequest {
         f.debug_struct("StableAccessTokenRequest")
             .field("grant_type", &self.grant_type)
             .field("appid", &self.appid)
-            .field("secret", &"[REDACTED]")
+            .field("secret", &REDACTED)
             .field("force_refresh", &self.force_refresh)
             .finish()
     }
@@ -84,7 +108,7 @@ impl fmt::Debug for StableAccessTokenRequest {
 
 /// Response from getStableAccessToken
 #[non_exhaustive]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct StableAccessTokenResponse {
     /// The stable access token
     #[serde(default)]
@@ -100,6 +124,17 @@ pub struct StableAccessTokenResponse {
     pub(crate) errmsg: String,
 }
 
+impl fmt::Debug for StableAccessTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StableAccessTokenResponse")
+            .field("access_token", &REDACTED)
+            .field("expires_in", &self.expires_in)
+            .field("errcode", &self.errcode)
+            .field("errmsg", &self.errmsg)
+            .finish()
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct CheckSessionKeyRequest {
     openid: String,
@@ -111,7 +146,7 @@ impl fmt::Debug for CheckSessionKeyRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CheckSessionKeyRequest")
             .field("openid", &self.openid)
-            .field("signature", &"[REDACTED]")
+            .field("signature", &REDACTED)
             .field("sig_method", &self.sig_method)
             .finish()
     }
@@ -128,7 +163,7 @@ impl fmt::Debug for ResetUserSessionKeyRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResetUserSessionKeyRequest")
             .field("openid", &self.openid)
-            .field("signature", &"[REDACTED]")
+            .field("signature", &REDACTED)
             .field("sig_method", &self.sig_method)
             .finish()
     }
@@ -136,7 +171,7 @@ impl fmt::Debug for ResetUserSessionKeyRequest {
 
 /// Response from resetUserSessionKey
 #[non_exhaustive]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ResetSessionKeyResponse {
     #[serde(default)]
     pub openid: String,
@@ -148,9 +183,19 @@ pub struct ResetSessionKeyResponse {
     pub(crate) errmsg: String,
 }
 
+impl fmt::Debug for ResetSessionKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetSessionKeyResponse")
+            .field("openid", &self.openid)
+            .field("session_key", &REDACTED)
+            .field("errcode", &self.errcode)
+            .field("errmsg", &self.errmsg)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct BaseApiResponse {
-    #[serde(default)]
     errcode: i32,
     #[serde(default)]
     errmsg: String,
@@ -187,6 +232,9 @@ impl AuthApi {
         let response: LoginResponse = self.context.client.get(path, &query).await?;
 
         WechatError::check_api(response.errcode, &response.errmsg)?;
+        if !response.is_success() {
+            return Err(decode_error("login response missing openid or session_key"));
+        }
 
         Ok(response)
     }
@@ -213,6 +261,11 @@ impl AuthApi {
         };
         let response: StableAccessTokenResponse = self.context.client.post(path, &body).await?;
         WechatError::check_api(response.errcode, &response.errmsg)?;
+        if response.access_token.trim().is_empty() {
+            return Err(decode_error(
+                "stable access token response missing access_token",
+            ));
+        }
         Ok(response)
     }
 
@@ -255,6 +308,11 @@ impl AuthApi {
             .authed_post("/wxa/resetusersessionkey", &body)
             .await?;
         WechatError::check_api(response.errcode, &response.errmsg)?;
+        if !has_identity_fields(&response.openid, &response.session_key) {
+            return Err(decode_error(
+                "reset session key response missing openid or session_key",
+            ));
+        }
         Ok(response)
     }
 }
@@ -432,5 +490,46 @@ mod tests {
         assert!(output.contains("signature"));
         assert!(output.contains("[REDACTED]"));
         assert!(!output.contains("another-sensitive-signature"));
+    }
+
+    #[test]
+    fn test_sensitive_response_debug_redacts_credentials() {
+        let login = LoginResponse {
+            openid: "o123".to_string(),
+            session_key: "unique-session-key-value".to_string(),
+            unionid: None,
+            errcode: 0,
+            errmsg: "ok".to_string(),
+        };
+        let login_debug = format!("{:?}", login);
+        assert!(login_debug.contains("[REDACTED]"));
+        assert!(!login_debug.contains("unique-session-key-value"));
+
+        let stable = StableAccessTokenResponse {
+            access_token: "unique-stable-token-value".to_string(),
+            expires_in: 7200,
+            errcode: 0,
+            errmsg: "ok".to_string(),
+        };
+        let stable_debug = format!("{:?}", stable);
+        assert!(stable_debug.contains("[REDACTED]"));
+        assert!(!stable_debug.contains("unique-stable-token-value"));
+
+        let reset = ResetSessionKeyResponse {
+            openid: "o123".to_string(),
+            session_key: "unique-reset-session-key".to_string(),
+            errcode: 0,
+            errmsg: "ok".to_string(),
+        };
+        let reset_debug = format!("{:?}", reset);
+        assert!(reset_debug.contains("[REDACTED]"));
+        assert!(!reset_debug.contains("unique-reset-session-key"));
+    }
+
+    #[test]
+    fn test_check_session_key_requires_explicit_errcode() {
+        assert!(serde_json::from_str::<BaseApiResponse>("{}").is_err());
+        let ok: BaseApiResponse = serde_json::from_str(r#"{"errcode":0,"errmsg":"ok"}"#).unwrap();
+        assert_eq!(ok.errcode, 0);
     }
 }

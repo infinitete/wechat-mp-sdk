@@ -24,8 +24,8 @@
 //!     let token_manager = TokenManager::new(client);
 //!
 //!     // Get token (automatically fetches if not cached)
-//!     let token = token_manager.get_token().await?;
-//!     println!("Token: {}", token);
+//!     // Never print or log the token: it grants full access to the WeChat API.
+//!     let _token = token_manager.get_token().await?;
 //!
 //!     // Invalidate cache when token is revoked
 //!     token_manager.invalidate().await;
@@ -41,6 +41,7 @@
 //! - [`WechatError::Api`] - WeChat API errors (invalid credentials, rate limits)
 //! - [`WechatError::Token`] - Token parsing or refresh failures
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use crate::client::WechatClient;
 use crate::error::{HttpError, WechatError};
 use crate::types::AccessToken;
-use crate::utils::jittered_delay;
+use crate::utils::{jittered_delay, REDACTED};
 
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_MS: u64 = 100;
@@ -75,7 +76,7 @@ impl CachedToken {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct TokenResponse {
     #[serde(default)]
     pub(crate) access_token: String,
@@ -85,6 +86,17 @@ pub(crate) struct TokenResponse {
     pub(crate) errcode: i32,
     #[serde(default)]
     pub(crate) errmsg: String,
+}
+
+impl fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &REDACTED)
+            .field("expires_in", &self.expires_in)
+            .field("errcode", &self.errcode)
+            .field("errmsg", &self.errmsg)
+            .finish()
+    }
 }
 
 impl TokenResponse {
@@ -464,6 +476,19 @@ mod tests {
             errmsg: String::new(),
         };
         assert!(response.is_success());
+    }
+
+    #[test]
+    fn test_token_response_debug_redacts_access_token() {
+        let response = TokenResponse {
+            access_token: "unique-token-value".to_string(),
+            expires_in: 7200,
+            errcode: 0,
+            errmsg: String::new(),
+        };
+        let debug = format!("{:?}", response);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("unique-token-value"));
     }
 
     #[test]

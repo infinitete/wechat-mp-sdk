@@ -64,7 +64,10 @@ impl std::error::Error for HttpError {
 
 impl From<reqwest::Error> for HttpError {
     fn from(e: reqwest::Error) -> Self {
-        HttpError::Reqwest(Arc::new(e))
+        // `reqwest::Error` includes the request URL in its Display/Debug output,
+        // which can contain `secret`, `js_code`, or `access_token` query values.
+        // Strip the URL before wrapping so errors and logs never expose credentials.
+        HttpError::Reqwest(Arc::new(e.without_url()))
     }
 }
 
@@ -211,7 +214,7 @@ impl WechatError {
 
 impl From<reqwest::Error> for WechatError {
     fn from(e: reqwest::Error) -> Self {
-        WechatError::Http(HttpError::Reqwest(Arc::new(e)))
+        WechatError::Http(HttpError::from(e))
     }
 }
 

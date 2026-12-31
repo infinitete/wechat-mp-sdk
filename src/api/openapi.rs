@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{WechatApi, WechatContext};
 use crate::error::WechatError;
+use crate::utils::REDACTED;
 
 // ============================================================================
 // Request Types (internal)
@@ -50,7 +51,7 @@ impl fmt::Debug for ClearQuotaByAppSecretRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClearQuotaByAppSecretRequest")
             .field("appid", &self.appid)
-            .field("appsecret", &"[REDACTED]")
+            .field("appsecret", &REDACTED)
             .finish()
     }
 }
@@ -115,7 +116,7 @@ pub struct ApiQuotaResponse {
 
 /// Request debug information
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct RidRequestInfo {
     /// Request invocation timestamp (Unix epoch seconds)
     #[serde(default)]
@@ -135,6 +136,19 @@ pub struct RidRequestInfo {
     /// Client IP address
     #[serde(default)]
     pub client_ip: String,
+}
+
+impl fmt::Debug for RidRequestInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RidRequestInfo")
+            .field("invoke_time", &self.invoke_time)
+            .field("cost_in_ms", &self.cost_in_ms)
+            .field("request_url", &REDACTED)
+            .field("request_body", &REDACTED)
+            .field("response_body", &REDACTED)
+            .field("client_ip", &REDACTED)
+            .finish()
+    }
 }
 
 /// Response from getRidInfo
@@ -784,5 +798,28 @@ mod tests {
         assert!(output.contains("appsecret"));
         assert!(output.contains("[REDACTED]"));
         assert!(!output.contains("top-secret-appsecret"));
+    }
+
+    #[test]
+    fn test_rid_request_info_debug_redacts_sensitive_fields() {
+        let info = RidRequestInfo {
+            invoke_time: 1,
+            cost_in_ms: 2,
+            request_url: "https://api.weixin.qq.com?access_token=unique-token".to_string(),
+            request_body: "unique-request-body".to_string(),
+            response_body: "unique-response-body".to_string(),
+            client_ip: "203.0.113.10".to_string(),
+        };
+
+        let output = format!("{:?}", info);
+        assert!(output.contains("[REDACTED]"));
+        for secret in [
+            "unique-token",
+            "unique-request-body",
+            "unique-response-body",
+            "203.0.113.10",
+        ] {
+            assert!(!output.contains(secret), "leaked {secret}: {output}");
+        }
     }
 }

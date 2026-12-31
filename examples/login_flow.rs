@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(unionid) = response.unionid {
                     println!("UnionID: {}", unionid);
                 }
-                println!("Session Key: {}", response.session_key);
+                // Keep session_key on the server; never print or log it.
             } else {
                 eprintln!("Login failed: {}", response.errmsg());
             }

@@ -31,21 +31,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use http::{Request, Uri};
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use reqwest::{Request as ReqwestRequest, Url};
 use tower::{Layer, Service};
 
 use crate::token::TokenManager;
-
-/// Characters that must be encoded in query parameter values.
-/// Includes: space, &, =, %, +, #, and control characters.
-const QUERY_VALUE_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'&')
-    .add(b'=')
-    .add(b'%')
-    .add(b'+')
-    .add(b'#');
+use crate::utils::rebuild_query_with_access_token;
 
 /// Middleware that injects access_token into requests.
 ///
@@ -176,25 +166,23 @@ where
     }
 }
 
-/// Add access_token query parameter to a URI.
+/// Add access_token query parameter to a URI, replacing any existing value.
 fn add_access_token_query(uri: &Uri, token: &str) -> Uri {
     let path_and_query = match uri.path_and_query() {
         Some(pq) => pq.as_str(),
         None => return uri.clone(),
     };
 
-    let separator = if path_and_query.contains('?') {
-        "&"
-    } else {
-        "?"
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_and_query, None),
     };
 
-    let encoded_token = utf8_percent_encode(token, QUERY_VALUE_ENCODE_SET);
-
-    let new_path_and_query = format!(
-        "{}{}access_token={}",
-        path_and_query, separator, encoded_token
-    );
+    let mut new_path_and_query =
+        String::with_capacity(path.len() + query.map_or(0, str::len) + token.len() + 20);
+    new_path_and_query.push_str(path);
+    new_path_and_query.push('?');
+    new_path_and_query.push_str(&rebuild_query_with_access_token(query, token));
 
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = match new_path_and_query.parse() {
@@ -207,7 +195,8 @@ fn add_access_token_query(uri: &Uri, token: &str) -> Uri {
 
 fn add_access_token_query_to_url(url: &Url, token: &str) -> Url {
     let mut url = url.clone();
-    url.query_pairs_mut().append_pair("access_token", token);
+    let new_query = rebuild_query_with_access_token(url.query(), token);
+    url.set_query(Some(&new_query));
     url
 }
 
@@ -218,7 +207,7 @@ fn access_token_fetch_warning_message() -> &'static str {
 /// Encode a token for URL query parameters using standard percent-encoding.
 #[cfg(test)]
 fn encode_token(token: &str) -> String {
-    utf8_percent_encode(token, QUERY_VALUE_ENCODE_SET).to_string()
+    crate::utils::encode_query_value(token)
 }
 
 /// Configuration for how the access token should be injected.
@@ -420,6 +409,62 @@ mod tests {
             new_uri.path_and_query().unwrap().as_str(),
             "/cgi-bin/user/info?openid=test&access_token=test_token_123"
         );
+    }
+
+    #[test]
+    fn test_add_access_token_query_replaces_existing_token() {
+        let uri: Uri = "https://api.weixin.qq.com/cgi-bin/user/info?access_token=old&openid=test"
+            .parse()
+            .unwrap();
+        let new_uri = add_access_token_query(&uri, "new_token");
+
+        let query = new_uri.path_and_query().unwrap().as_str();
+        assert_eq!(query.matches("access_token=").count(), 1);
+        assert!(query.contains("access_token=new_token"));
+        assert!(!query.contains("old"));
+        assert!(query.contains("openid=test"));
+    }
+
+    #[test]
+    fn test_add_access_token_query_replaces_percent_encoded_key() {
+        let uri: Uri = "https://api.weixin.qq.com/cgi-bin/user/info?access%5Ftoken=old&openid=test"
+            .parse()
+            .unwrap();
+        let new_uri = add_access_token_query(&uri, "new_token");
+
+        let query = new_uri.path_and_query().unwrap().as_str();
+        assert_eq!(query.matches("token=").count(), 1);
+        assert!(query.contains("access_token=new_token"));
+        assert!(!query.contains("old"));
+        assert!(query.contains("openid=test"));
+    }
+
+    #[test]
+    fn test_add_access_token_query_to_url_replaces_existing_token() {
+        let url =
+            Url::parse("https://api.weixin.qq.com/cgi-bin/user/info?access_token=old&openid=test")
+                .unwrap();
+        let new_url = add_access_token_query_to_url(&url, "new_token");
+
+        let query = new_url.query().unwrap();
+        assert_eq!(query.matches("access_token=").count(), 1);
+        assert!(query.contains("access_token=new_token"));
+        assert!(!query.contains("old"));
+        assert!(query.contains("openid=test"));
+    }
+
+    #[test]
+    fn test_add_access_token_query_to_url_replaces_encoded_key_and_preserves_encoding() {
+        let url =
+            Url::parse("https://api.weixin.qq.com/cgi-bin/user/info?access%5Ftoken=old&name=a%20b")
+                .unwrap();
+        let new_url = add_access_token_query_to_url(&url, "new_token");
+
+        let query = new_url.query().unwrap();
+        assert_eq!(query.matches("token=").count(), 1);
+        assert!(query.contains("access_token=new_token"));
+        assert!(!query.contains("old"));
+        assert!(query.contains("name=a%20b"));
     }
 
     #[test]

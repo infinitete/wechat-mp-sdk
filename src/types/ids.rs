@@ -4,16 +4,8 @@ use std::fmt;
 
 use crate::error::WechatError;
 
-fn contains_control_chars(s: &str) -> bool {
-    s.chars().any(|c| c.is_ascii_control())
-}
-
-fn is_whitespace_only(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_whitespace())
-}
-
-fn has_leading_trailing_whitespace(s: &str) -> bool {
-    s != s.trim()
+fn contains_control_or_whitespace(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
 }
 
 fn validate_base64_and_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -33,11 +25,15 @@ pub struct AppId(String);
 impl AppId {
     pub fn new(id: impl Into<String>) -> Result<Self, WechatError> {
         let id = id.into();
+        if contains_control_or_whitespace(&id) {
+            return Err(WechatError::InvalidAppId(
+                "AppId must not contain whitespace or control characters".to_string(),
+            ));
+        }
         if !id.starts_with("wx") {
-            return Err(WechatError::InvalidAppId(format!(
-                "AppId must start with 'wx', got {}",
-                id
-            )));
+            return Err(WechatError::InvalidAppId(
+                "AppId must start with 'wx'".to_string(),
+            ));
         }
         if id.len() != 18 {
             return Err(WechatError::InvalidAppId(format!(
@@ -87,14 +83,9 @@ impl AppSecret {
                 "AppSecret must not be empty".to_string(),
             ));
         }
-        if is_whitespace_only(&secret) {
+        if contains_control_or_whitespace(&secret) {
             return Err(WechatError::InvalidAppSecret(
-                "AppSecret must not be whitespace-only".to_string(),
-            ));
-        }
-        if contains_control_chars(&secret) {
-            return Err(WechatError::InvalidAppSecret(
-                "AppSecret must not contain control characters".to_string(),
+                "AppSecret must not contain whitespace or control characters".to_string(),
             ));
         }
         Ok(Self(secret))
@@ -124,6 +115,11 @@ impl OpenId {
                 id.len()
             )));
         }
+        if contains_control_or_whitespace(&id) {
+            return Err(WechatError::InvalidOpenId(
+                "OpenId must not contain whitespace or control characters".to_string(),
+            ));
+        }
         Ok(Self(id))
     }
 
@@ -150,14 +146,9 @@ impl UnionId {
                 "UnionId must not be empty".to_string(),
             ));
         }
-        if is_whitespace_only(&id) {
+        if contains_control_or_whitespace(&id) {
             return Err(WechatError::InvalidUnionId(
-                "UnionId must not be whitespace-only".to_string(),
-            ));
-        }
-        if contains_control_chars(&id) {
-            return Err(WechatError::InvalidUnionId(
-                "UnionId must not contain control characters".to_string(),
+                "UnionId must not contain whitespace or control characters".to_string(),
             ));
         }
         Ok(Self(id))
@@ -192,19 +183,9 @@ impl SessionKey {
                 "SessionKey must not be empty".to_string(),
             ));
         }
-        if is_whitespace_only(&key) {
+        if contains_control_or_whitespace(&key) {
             return Err(WechatError::InvalidSessionKey(
-                "SessionKey must not be whitespace-only".to_string(),
-            ));
-        }
-        if has_leading_trailing_whitespace(&key) {
-            return Err(WechatError::InvalidSessionKey(
-                "SessionKey must not have leading/trailing whitespace".to_string(),
-            ));
-        }
-        if contains_control_chars(&key) {
-            return Err(WechatError::InvalidSessionKey(
-                "SessionKey must not contain control characters".to_string(),
+                "SessionKey must not contain whitespace or control characters".to_string(),
             ));
         }
         let decoded = validate_base64_and_decode(&key)
@@ -230,8 +211,14 @@ impl fmt::Display for SessionKey {
 }
 
 /// WeChat Access Token
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AccessToken(String);
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AccessToken(****)")
+    }
+}
 
 impl AccessToken {
     pub fn new(token: impl Into<String>) -> Result<Self, WechatError> {
@@ -241,19 +228,9 @@ impl AccessToken {
                 "AccessToken must not be empty".to_string(),
             ));
         }
-        if is_whitespace_only(&token) {
+        if contains_control_or_whitespace(&token) {
             return Err(WechatError::InvalidAccessToken(
-                "AccessToken must not be whitespace-only".to_string(),
-            ));
-        }
-        if contains_control_chars(&token) {
-            return Err(WechatError::InvalidAccessToken(
-                "AccessToken must not contain control characters".to_string(),
-            ));
-        }
-        if has_leading_trailing_whitespace(&token) {
-            return Err(WechatError::InvalidAccessToken(
-                "AccessToken must not have leading/trailing whitespace".to_string(),
+                "AccessToken must not contain whitespace or control characters".to_string(),
             ));
         }
         Ok(Self(token))
@@ -266,7 +243,7 @@ impl AccessToken {
 
 impl fmt::Display for AccessToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.as_str())
+        write!(f, "***")
     }
 }
 
@@ -488,19 +465,19 @@ mod tests {
     }
 
     // ========================================================================
-    // COMPATIBILITY MATRIX - Validation now hardened
+    // COMPATIBILITY MATRIX - Validation hardened
     // ========================================================================
     //
-    // | Type         | Valid Input                    | Accepts |
-    // |--------------|--------------------------------|---------|
-    // | SessionKey   | Valid base64, 16 bytes decoded| YES     |
-    // | SessionKey   | Empty/whitespace/invalid      | NO      |
-    // | AppSecret    | Non-empty, no control chars   | YES     |
-    // | AppSecret    | Empty/whitespace-only/ctrl    | NO      |
-    // | UnionId      | Non-empty, no control chars   | YES     |
-    // | UnionId      | Empty/whitespace-only/ctrl    | NO      |
-    // | AccessToken  | Non-empty, no ws/ctrl         | YES     |
-    // | AccessToken  | Empty/whitespace/ctrl/ws-ws   | NO      |
+    // All ID/token newtypes reject ASCII control characters and whitespace.
+    //
+    // | Type         | Valid Input                                |
+    // |--------------|--------------------------------------------|
+    // | AppId        | Starts with `wx`, exactly 18 characters    |
+    // | OpenId       | 20-40 characters, no whitespace/control    |
+    // | UnionId      | Non-empty, no whitespace/control           |
+    // | AppSecret    | Non-empty, no whitespace/control           |
+    // | AccessToken  | Non-empty, no whitespace/control           |
+    // | SessionKey   | Valid base64 decoding to exactly 16 bytes  |
     // ========================================================================
 
     // ========================================================================
@@ -538,8 +515,42 @@ mod tests {
     }
 
     #[test]
-    fn test_display_access_token() {
+    fn test_display_access_token_redacted() {
         let token = AccessToken::new("token1234567890abcdef").unwrap();
-        assert_eq!(format!("{}", token), "token1234567890abcdef");
+        assert_eq!(format!("{}", token), "***");
+    }
+
+    #[test]
+    fn test_debug_access_token_redacted() {
+        let token = AccessToken::new("token1234567890abcdef").unwrap();
+        let debug_output = format!("{:?}", token);
+        assert_eq!(debug_output, "AccessToken(****)");
+        assert!(!debug_output.contains("token1234567890abcdef"));
+    }
+
+    #[test]
+    fn test_app_id_rejects_whitespace_and_control_chars() {
+        for input in [
+            "wx1234567890abc\nde",
+            "wx1234567890abc de",
+            "wx1234567890abcde ",
+        ] {
+            let err = AppId::new(input).unwrap_err();
+            assert!(matches!(err, WechatError::InvalidAppId(_)));
+            assert!(err.to_string().contains("whitespace or control"));
+        }
+    }
+
+    #[test]
+    fn test_open_id_rejects_whitespace_and_control_chars() {
+        for input in [
+            "o123456789012345678\n",
+            "o1234567890 123456789",
+            " o12345678901234567 ",
+        ] {
+            let err = OpenId::new(input).unwrap_err();
+            assert!(matches!(err, WechatError::InvalidOpenId(_)));
+            assert!(err.to_string().contains("whitespace or control"));
+        }
     }
 }

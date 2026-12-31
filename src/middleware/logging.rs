@@ -49,52 +49,7 @@ pub struct LoggingMiddlewareService<S> {
     verbose: bool,
 }
 
-const SENSITIVE_FIELDS: &[&str] = &[
-    "access_token",
-    "appsecret",
-    "secret",
-    "session_key",
-    "password",
-    "token",
-    "authorization",
-];
-
 impl<S> LoggingMiddlewareService<S> {
-    fn redact_url(url: &str) -> String {
-        if let Some(idx) = url.find('?') {
-            let base = &url[..idx];
-            let query = &url[idx + 1..];
-            let redacted_query: String = query
-                .split('&')
-                .map(|param| {
-                    if let Some(eq_idx) = param.find('=') {
-                        let key = &param[..eq_idx];
-                        if SENSITIVE_FIELDS.iter().any(|s| key.eq_ignore_ascii_case(s)) {
-                            format!("{}={}", key, "[REDACTED]")
-                        } else {
-                            param.to_string()
-                        }
-                    } else {
-                        param.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            format!("{}?{}", base, redacted_query)
-        } else {
-            url.to_string()
-        }
-    }
-
-    fn log_request(method: &str, url: &str, verbose: bool) {
-        let safe_url = Self::redact_url(url);
-        if verbose {
-            debug!("[WechatMp] >>> {} {}", method, safe_url);
-        } else {
-            info!("[WechatMp] {} {}", method, safe_url);
-        }
-    }
-
     fn log_response(status: u16, duration: std::time::Duration, verbose: bool) {
         if verbose {
             debug!(
@@ -149,13 +104,25 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
-        let method = req.method().as_str().to_string();
-        let url = req.url().to_string();
         let verbose = self.verbose;
+        let log_level = if verbose {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        let log_request = log::log_enabled!(log_level);
+        let method = log_request.then(|| req.method().clone());
+        let safe_url = log_request.then(|| crate::utils::redact_url(req.url()));
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
-            Self::log_request(&method, &url, verbose);
+            if let (Some(method), Some(safe_url)) = (method, safe_url) {
+                if verbose {
+                    debug!("[WechatMp] >>> {} {}", method, safe_url);
+                } else {
+                    info!("[WechatMp] {} {}", method, safe_url);
+                }
+            }
 
             let start = Instant::now();
             let response = inner.call(req).await?;
@@ -170,37 +137,109 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::sync::{Mutex, Once, OnceLock};
+
     use reqwest::Client;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::*;
+    use crate::utils::redact_url_str;
+
+    thread_local! {
+        static LOGS_DISABLED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    static CAPTURED_LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static LOGGER_INIT: Once = Once::new();
+    static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
+
+    struct CaptureLogger;
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            !LOGS_DISABLED.with(Cell::get)
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if let Some(logs) = CAPTURED_LOGS.get() {
+                if let Ok(mut logs) = logs.lock() {
+                    logs.push(format!("{}", record.args()));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn init_capture_logger() -> &'static Mutex<Vec<String>> {
+        let logs = CAPTURED_LOGS.get_or_init(|| Mutex::new(Vec::new()));
+        LOGGER_INIT.call_once(|| {
+            log::set_logger(&CAPTURE_LOGGER).expect("capture logger already installed");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        logs
+    }
+
+    struct DisableLogs;
+
+    impl DisableLogs {
+        fn new() -> Self {
+            LOGS_DISABLED.with(|disabled| disabled.set(true));
+            Self
+        }
+    }
+
+    impl Drop for DisableLogs {
+        fn drop(&mut self) {
+            LOGS_DISABLED.with(|disabled| disabled.set(false));
+        }
+    }
+
     #[test]
-    fn test_redact_url_no_sensitive_params() {
+    fn test_redact_url_drops_query_even_when_not_sensitive() {
         let url = "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential";
-        let redacted = LoggingMiddlewareService::<()>::redact_url(url);
-        assert_eq!(redacted, url);
+        let redacted = redact_url_str(url);
+        assert_eq!(redacted, "https://api.weixin.qq.com/cgi-bin/token");
     }
 
     #[test]
     fn test_redact_url_with_access_token() {
         let url = "https://api.weixin.qq.com/cgi-bin/token?access_token=abc123&grant_type=client_credential";
-        let redacted = LoggingMiddlewareService::<()>::redact_url(url);
-        assert!(redacted.contains("access_token=[REDACTED]"));
-        assert!(redacted.contains("grant_type=client_credential"));
+        let redacted = redact_url_str(url);
+        assert!(!redacted.contains("abc123"));
+        assert!(!redacted.contains("access_token"));
+        assert_eq!(redacted, "https://api.weixin.qq.com/cgi-bin/token");
     }
 
     #[test]
-    fn test_redact_url_with_secret() {
-        let url = "https://api.weixin.qq.com/cgi-bin/token?appsecret=mysecret&grant_type=client_credential";
-        let redacted = LoggingMiddlewareService::<()>::redact_url(url);
-        assert!(redacted.contains("appsecret=[REDACTED]"));
+    fn test_redact_url_with_secret_and_js_code() {
+        let url = "https://api.weixin.qq.com/sns/jscode2session?appid=wx123&secret=mysecret&js_code=code123&grant_type=authorization_code";
+        let redacted = redact_url_str(url);
+        assert!(!redacted.contains("mysecret"));
+        assert!(!redacted.contains("code123"));
+        assert!(!redacted.contains("secret"));
+        assert!(!redacted.contains("js_code"));
     }
 
     #[test]
-    fn test_redact_url_with_session_key() {
-        let url = "https://api.weixin.qq.com/wxa/getUserInfo?session_key=key123&encryptedData=data";
-        let redacted = LoggingMiddlewareService::<()>::redact_url(url);
-        assert!(redacted.contains("session_key=[REDACTED]"));
+    fn test_redact_url_with_encoded_sensitive_params() {
+        let url =
+            "https://api.weixin.qq.com/wxa/test?access%5Ftoken=encoded123&js%5Fcode=encoded456";
+        let redacted = redact_url_str(url);
+        assert!(!redacted.contains("encoded123"));
+        assert!(!redacted.contains("encoded456"));
+        assert_eq!(redacted, "https://api.weixin.qq.com/wxa/test");
+    }
+
+    #[test]
+    fn test_redact_url_strips_userinfo_and_fragment() {
+        let url = "https://user:pass@api.weixin.qq.com/cgi-bin/token?session_key=key123#frag";
+        let redacted = redact_url_str(url);
+        assert_eq!(redacted, "https://api.weixin.qq.com/cgi-bin/token");
+        for secret in ["user", "pass", "key123", "frag"] {
+            assert!(!redacted.contains(secret));
+        }
     }
 
     #[test]
@@ -252,6 +291,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_logging_does_not_expose_secrets() {
+        let captured = init_capture_logger();
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -270,16 +311,77 @@ mod tests {
         let mut service = middleware.layer(client.clone());
 
         let url = format!(
-            "http://{}//cgi-bin/token?access_token=secret123&appsecret=mysecret&grant_type=client_credential",
+            "http://{}/protected-log-marker?access_token=secret123&appsecret=mysecret&js_code=login-code-secret&grant_type=client_credential",
             addr
         );
         let req = client.get(&url).build().unwrap();
 
         let _ = service.call(req).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), server).await;
 
-        tokio::select! {
-            _ = server => {}
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        let logs = captured.lock().unwrap();
+        let marker_lines: Vec<&String> = logs
+            .iter()
+            .filter(|line| line.contains("protected-log-marker"))
+            .collect();
+        assert!(
+            !marker_lines.is_empty(),
+            "expected safe path to be logged: {:?}",
+            *logs
+        );
+        for line in marker_lines {
+            assert!(!line.contains("secret123"), "leaked access_token: {line}");
+            assert!(!line.contains("mysecret"), "leaked appsecret: {line}");
+            assert!(
+                !line.contains("login-code-secret"),
+                "leaked js_code: {line}"
+            );
+            assert!(!line.contains("access_token"), "leaked query key: {line}");
+            assert!(!line.contains("appsecret"), "leaked query key: {line}");
+            assert!(!line.contains("js_code"), "leaked query key: {line}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_logging_skips_url_when_level_disabled() {
+        let captured = init_capture_logger();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::builder().build().unwrap();
+        let middleware = LoggingMiddleware::new().verbose();
+        let mut service = middleware.layer(client.clone());
+
+        let url = format!(
+            "http://{}/disabled-log-marker?access_token=disabled-secret",
+            addr
+        );
+        let req = client.get(&url).build().unwrap();
+
+        let future = {
+            let _guard = DisableLogs::new();
+            service.call(req)
+        };
+        let _ = future.await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), server).await;
+
+        let logs = captured.lock().unwrap();
+        assert!(
+            !logs.iter().any(|line| {
+                line.contains("disabled-log-marker") || line.contains("disabled-secret")
+            }),
+            "disabled logging must not emit request URL: {:?}",
+            *logs
+        );
     }
 }

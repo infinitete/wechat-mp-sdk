@@ -16,11 +16,18 @@
 //! let encrypted_data = "encrypted_data_from_miniprogram";
 //! let iv = "iv_from_miniprogram";
 //!
+//! // Prefer the WechatMp facade, which verifies the watermark AppID automatically.
+//! // When using the free function, verify the watermark and freshness explicitly:
 //! let decrypted = crypto::decrypt_user_data(session_key, encrypted_data, iv)?;
-//! let user_info: UserInfo = serde_json::from_str(&decrypted)?;
+//! let now_ts = std::time::SystemTime::now()
+//!     .duration_since(std::time::UNIX_EPOCH)?
+//!     .as_secs() as i64;
+//! crypto::verify_watermark_with_max_skew(&decrypted, "wx_your_appid", now_ts, 300)?;
 //! ```
 
 pub mod aes;
 
 pub use crate::types::Watermark;
-pub use aes::{decrypt_user_data, verify_watermark, DecryptedUserData};
+pub use aes::{
+    decrypt_user_data, verify_watermark, verify_watermark_with_max_skew, DecryptedUserData,
+};

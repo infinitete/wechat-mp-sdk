@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::r#trait::{WechatApi, WechatContext};
 use crate::error::WechatError;
 use crate::types::Watermark;
+use crate::utils::REDACTED;
 
 /// User information from WeChat
 #[non_exhaustive]
@@ -49,7 +51,7 @@ impl UserInfo {
 
 /// Phone number information from getPhoneNumber API
 #[non_exhaustive]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct PhoneInfo {
     /// User's phone number (with country code, e.g., +8613800138000)
     pub phone_number: String,
@@ -59,6 +61,17 @@ pub struct PhoneInfo {
     pub country_code: String,
     /// Watermark information
     pub watermark: Watermark,
+}
+
+impl fmt::Debug for PhoneInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhoneInfo")
+            .field("phone_number", &REDACTED)
+            .field("pure_phone_number", &REDACTED)
+            .field("country_code", &self.country_code)
+            .field("watermark", &self.watermark)
+            .finish()
+    }
 }
 
 impl PhoneInfo {
@@ -110,14 +123,30 @@ impl PhoneNumberResponse {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct PhoneNumberRequest {
     code: String,
 }
 
-#[derive(Debug, Serialize)]
+impl fmt::Debug for PhoneNumberRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhoneNumberRequest")
+            .field("code", &REDACTED)
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
 struct PluginOpenPIdRequest {
     code: String,
+}
+
+impl fmt::Debug for PluginOpenPIdRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginOpenPIdRequest")
+            .field("code", &REDACTED)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -125,11 +154,21 @@ struct CheckEncryptedDataRequest {
     encrypted_msg_hash: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct UserEncryptKeyRequest {
     openid: String,
     signature: String,
     sig_method: String,
+}
+
+impl fmt::Debug for UserEncryptKeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserEncryptKeyRequest")
+            .field("openid", &self.openid)
+            .field("signature", &REDACTED)
+            .field("sig_method", &self.sig_method)
+            .finish()
+    }
 }
 
 /// Response from getPluginOpenPId
@@ -173,7 +212,7 @@ pub struct PaidUnionIdResponse {
 
 /// Encrypt key info entry
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct EncryptKeyInfo {
     #[serde(default)]
     pub encrypt_key: String,
@@ -185,6 +224,18 @@ pub struct EncryptKeyInfo {
     pub iv: String,
     #[serde(default)]
     pub create_time: i64,
+}
+
+impl fmt::Debug for EncryptKeyInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptKeyInfo")
+            .field("encrypt_key", &REDACTED)
+            .field("version", &self.version)
+            .field("expire_in", &self.expire_in)
+            .field("iv", &REDACTED)
+            .field("create_time", &self.create_time)
+            .finish()
+    }
 }
 
 /// Response from getUserEncryptKey
@@ -461,5 +512,60 @@ mod tests {
         let json = r#"{"errcode": 0, "errmsg": "ok"}"#;
         let response: UserEncryptKeyResponse = serde_json::from_str(json).unwrap();
         assert!(response.key_info_list.is_empty());
+    }
+
+    #[test]
+    fn test_sensitive_debug_output_is_redacted() {
+        let key_info = EncryptKeyInfo {
+            encrypt_key: "unique-encrypt-key".to_string(),
+            version: 1,
+            expire_in: 3600,
+            iv: "unique-iv-value".to_string(),
+            create_time: 1,
+        };
+        let debug = format!("{:?}", key_info);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("unique-encrypt-key"));
+        assert!(!debug.contains("unique-iv-value"));
+
+        let response = UserEncryptKeyResponse {
+            key_info_list: vec![key_info],
+            errcode: 0,
+            errmsg: "ok".to_string(),
+        };
+        let debug = format!("{:?}", response);
+        assert!(!debug.contains("unique-encrypt-key"));
+
+        let request = UserEncryptKeyRequest {
+            openid: "o123".to_string(),
+            signature: "unique-signature".to_string(),
+            sig_method: "hmac_sha256".to_string(),
+        };
+        let debug = format!("{:?}", request);
+        assert!(!debug.contains("unique-signature"));
+
+        let phone = PhoneInfo::new(
+            "+8613800138000",
+            "13800138000",
+            "86",
+            Watermark::new(1, "wx1234567890abcdef"),
+        );
+        let debug = format!("{:?}", phone);
+        assert!(!debug.contains("13800138000"));
+        assert!(debug.contains("[REDACTED]"));
+
+        let phone_request = PhoneNumberRequest {
+            code: "unique-phone-code".to_string(),
+        };
+        let debug = format!("{:?}", phone_request);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("unique-phone-code"));
+
+        let plugin_request = PluginOpenPIdRequest {
+            code: "unique-plugin-code".to_string(),
+        };
+        let debug = format!("{:?}", plugin_request);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("unique-plugin-code"));
     }
 }

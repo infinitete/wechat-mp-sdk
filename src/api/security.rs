@@ -8,12 +8,14 @@
 //! - [`SecurityApi::media_check_async`] - Async check media for policy violations
 //! - [`SecurityApi::get_user_risk_rank`] - Get user risk rank score
 
+use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{WechatApi, WechatContext};
-use crate::error::WechatError;
+use crate::error::{HttpError, WechatError};
+use crate::utils::REDACTED;
 
 // ============================================================================
 // Request Types (internal)
@@ -36,7 +38,7 @@ struct MediaCheckAsyncRequest {
     scene: u8,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 struct UserRiskRankRequest {
     appid: String,
     openid: String,
@@ -51,6 +53,27 @@ struct UserRiskRankRequest {
     extended_info: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     is_test: Option<bool>,
+}
+
+impl fmt::Debug for UserRiskRankRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserRiskRankRequest")
+            .field("appid", &self.appid)
+            .field("openid", &self.openid)
+            .field("scene", &self.scene)
+            .field("client_ip", &self.client_ip.as_ref().map(|_| REDACTED))
+            .field("mobile_no", &self.mobile_no.as_ref().map(|_| REDACTED))
+            .field(
+                "email_address",
+                &self.email_address.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "extended_info",
+                &self.extended_info.as_ref().map(|_| REDACTED),
+            )
+            .field("is_test", &self.is_test)
+            .finish()
+    }
 }
 
 // ============================================================================
@@ -131,7 +154,6 @@ pub struct MediaCheckAsyncResponse {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UserRiskRankResponse {
     /// Risk rank: 0-4 (0=no risk, 4=highest risk)
-    #[serde(default)]
     pub risk_rank: i32,
     /// Union ID (note: WeChat API field is "unoin_id", not "union_id")
     #[serde(default)]
@@ -146,7 +168,7 @@ pub struct UserRiskRankResponse {
 
 /// Options for getUserRiskRank
 #[non_exhaustive]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct UserRiskRankOptions {
     /// Client IP address
     pub client_ip: Option<String>,
@@ -158,6 +180,24 @@ pub struct UserRiskRankOptions {
     pub extended_info: Option<String>,
     /// Whether this is a test request
     pub is_test: Option<bool>,
+}
+
+impl fmt::Debug for UserRiskRankOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserRiskRankOptions")
+            .field("client_ip", &self.client_ip.as_ref().map(|_| REDACTED))
+            .field("mobile_no", &self.mobile_no.as_ref().map(|_| REDACTED))
+            .field(
+                "email_address",
+                &self.email_address.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "extended_info",
+                &self.extended_info.as_ref().map(|_| REDACTED),
+            )
+            .field("is_test", &self.is_test)
+            .finish()
+    }
 }
 
 // ============================================================================
@@ -203,6 +243,15 @@ impl SecurityApi {
             .authed_post("/wxa/msg_sec_check", &body)
             .await?;
         WechatError::check_api(response.errcode, &response.errmsg)?;
+        if !matches!(
+            response.result.suggest.as_str(),
+            "pass" | "risky" | "review"
+        ) {
+            return Err(WechatError::Http(HttpError::Decode(format!(
+                "invalid msg_sec_check suggestion: {:?}",
+                response.result.suggest
+            ))));
+        }
         Ok(response)
     }
 
@@ -267,6 +316,12 @@ impl SecurityApi {
             .authed_post("/wxa/getuserriskrank", &body)
             .await?;
         WechatError::check_api(response.errcode, &response.errmsg)?;
+        if !(0..=4).contains(&response.risk_rank) {
+            return Err(WechatError::Http(HttpError::Decode(format!(
+                "invalid risk_rank: {}",
+                response.risk_rank
+            ))));
+        }
         Ok(response)
     }
 }
@@ -392,11 +447,16 @@ mod tests {
     }
 
     #[test]
-    fn test_user_risk_rank_response_defaults() {
+    fn test_user_risk_rank_response_requires_risk_rank() {
         let json = r#"{"errcode": 0, "errmsg": "ok"}"#;
+        assert!(serde_json::from_str::<UserRiskRankResponse>(json).is_err());
+    }
+
+    #[test]
+    fn test_user_risk_rank_response_explicit_zero_is_allowed() {
+        let json = r#"{"risk_rank": 0, "errcode": 0, "errmsg": "ok"}"#;
         let response: UserRiskRankResponse = serde_json::from_str(json).unwrap();
         assert_eq!(response.risk_rank, 0);
-        assert_eq!(response.unoin_id, 0);
     }
 
     #[test]
@@ -520,5 +580,44 @@ mod tests {
         let response = result.unwrap();
         assert_eq!(response.risk_rank, 1);
         assert_eq!(response.unoin_id, 99);
+    }
+
+    #[test]
+    fn test_risk_rank_types_debug_redacts_pii() {
+        let secrets = [
+            "203.0.113.10",
+            "13800138000",
+            "user@example.com",
+            "unique-extended-info",
+        ];
+
+        let options = UserRiskRankOptions {
+            client_ip: Some(secrets[0].to_string()),
+            mobile_no: Some(secrets[1].to_string()),
+            email_address: Some(secrets[2].to_string()),
+            extended_info: Some(secrets[3].to_string()),
+            is_test: Some(false),
+        };
+        let debug = format!("{:?}", options);
+        for secret in secrets {
+            assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("REDACTED"));
+
+        let request = UserRiskRankRequest {
+            appid: "wx1234567890abcdef".to_string(),
+            openid: "openid123".to_string(),
+            scene: 0,
+            client_ip: Some(secrets[0].to_string()),
+            mobile_no: Some(secrets[1].to_string()),
+            email_address: Some(secrets[2].to_string()),
+            extended_info: Some(secrets[3].to_string()),
+            is_test: Some(false),
+        };
+        let debug = format!("{:?}", request);
+        for secret in secrets {
+            assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("REDACTED"));
     }
 }

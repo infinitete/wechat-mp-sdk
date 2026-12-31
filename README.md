@@ -71,8 +71,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 登录凭证校验（无需手动管理 Token）
     let login_response = wechat.auth_login("code_from_wx_login").await?;
     println!("OpenID: {}", login_response.openid);
-    println!("Session Key: {}", login_response.session_key);
-    
+    // session_key 属于服务端敏感凭据，请勿打印或写入日志
+
     Ok(())
 }
 ```
@@ -111,8 +111,8 @@ Token 管理已内置于客户端，无需手动创建 `TokenManager`。
 // 使用 wx.login() 获取的 code 进行登录
 let response = wechat.auth_login("code_from_miniprogram").await?;
 println!("OpenID: {}", response.openid);
-println!("Session Key: {}", response.session_key);
 println!("UnionID: {:?}", response.unionid);
+// session_key 属于服务端敏感凭据，请仅保存在服务端安全存储中，不要打印或记录
 ```
 
 ### 用户信息
@@ -122,7 +122,7 @@ println!("UnionID: {:?}", response.unionid);
 let phone_response = wechat
     .get_phone_number("code_from_getPhoneNumber")
     .await?;
-println!("Phone: {}", phone_response.phone_info.phone_number);
+// 手机号属于用户 PII，请勿打印或写入日志；此处可按业务需要使用 phone_response.phone_info
 ```
 
 ### 客服消息
@@ -251,7 +251,7 @@ use std::time::Duration;
 
 // 获取当前 Access Token（自动缓存和刷新，并发安全）
 let token = wechat.get_access_token().await?;
-println!("Access Token: {}", token);
+// 请勿打印或记录 access_token；仅在内存中使用 SDK 内部注入
 
 // 手动失效 Token（当检测到 Token 被第三方恶意使用时）
 wechat.invalidate_token().await;
@@ -269,16 +269,16 @@ wechat.invalidate_token().await;
 ### 数据解密
 
 ```rust
-let session_key = "session_key_from_login";
+use wechat_mp_sdk::types::SessionKey;
+
+// 示例占位值（解码后为 16 字节）；实际值来自登录响应并通过 SessionKey::new 校验
+let session_key = SessionKey::new("YWJjZGVmZ2hpamtsbW5vcA==")?;
 let encrypted_data = "encrypted_data_from_miniprogram";
 let iv = "iv_from_miniprogram";
 
-// 解密用户数据
+// 解密用户数据（Facade 会自动校验 watermark AppID 与当前客户端一致）
 let decrypted = wechat
-    .decrypt_user_data(session_key, encrypted_data, iv)?;
-
-// 校验 watermark
-wechat.verify_watermark(&decrypted)?;
+    .decrypt_user_data(&session_key, encrypted_data, iv)?;
 
 // 建议同时校验 watermark 时间新鲜度（示例：允许 5 分钟时钟偏差）
 let now_ts = std::time::SystemTime::now()
@@ -287,7 +287,7 @@ let now_ts = std::time::SystemTime::now()
 decrypted.watermark.verify_timestamp_freshness(now_ts, 300)?;
 
 // 访问解密后的数据
-if let Some(open_id) = &decrypted.open_id {
+if let Some(open_id) = decrypted.open_id() {
     println!("OpenID: {}", open_id);
 }
 ```
@@ -365,11 +365,12 @@ fn send_message(to: OpenId) { /* ... */ }
 
 | 类型 | 验证规则 | 拒绝内容 |
 |------|----------|----------|
-| `AppId` | 以 "wx" 开头，18 字符 | 长度不符、前缀错误 |
-| `AppSecret` | 非空、无控制字符 | 空字符串、全空白、控制字符 |
-| `SessionKey` | 有效 base64，解码后 16 字节 | 空、空白、无效 base64、长度不符 |
-| `UnionId` | 非空、无控制字符 | 空字符串、全空白、控制字符 |
-| `AccessToken` | 非空、无首尾空白、无控制字符 | 空、全空白、控制字符、首尾空格 |
+| `AppId` | 以 "wx" 开头，18 字符，无空白/控制字符 | 长度不符、前缀错误、空白、控制字符 |
+| `OpenId` | 20-40 字符，无空白/控制字符 | 长度不符、空白、控制字符 |
+| `AppSecret` | 非空，无空白/控制字符 | 空字符串、空白、控制字符 |
+| `SessionKey` | 有效 base64，解码后 16 字节 | 空、空白/控制字符、无效 base64、长度不符 |
+| `UnionId` | 非空，无空白/控制字符 | 空字符串、空白、控制字符 |
+| `AccessToken` | 非空，无空白/控制字符 | 空、空白、控制字符 |
 
 ### 验证失败处理
 

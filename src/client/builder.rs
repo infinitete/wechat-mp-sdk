@@ -10,6 +10,7 @@ use crate::api::WechatContext;
 use crate::error::WechatError;
 use crate::token::TokenManager;
 use crate::types::{AppId, AppSecret};
+use crate::utils::redact_url_str;
 
 use super::wechat_client::{
     WechatClient, DEFAULT_BASE_URL, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS,
@@ -35,7 +36,7 @@ impl<M> std::fmt::Debug for WechatMpBuilder<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WechatMpBuilder")
             .field("appid", &self.appid)
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.base_url.as_deref().map(redact_url_str))
             .field("timeout", &self.timeout)
             .field("connect_timeout", &self.connect_timeout)
             .field("middleware", &self.middleware.as_ref().map(|_| ".."))
@@ -103,13 +104,6 @@ impl<M> WechatMpBuilder<M> {
         let base_url = self
             .base_url
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-
-        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            return Err(WechatError::Config(format!(
-                "base_url must start with http:// or https://, got: {}",
-                base_url
-            )));
-        }
 
         let timeout = self
             .timeout
@@ -322,5 +316,18 @@ mod tests {
         let result = WechatMp::builder().appid(appid).build();
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_mp_builder_debug_redacts_base_url() {
+        let debug = format!(
+            "{:?}",
+            WechatMp::builder()
+                .base_url("https://user:supersecret@api.weixin.qq.com?token=query-secret#frag")
+        );
+        assert!(!debug.contains("supersecret"));
+        assert!(!debug.contains("query-secret"));
+        assert!(!debug.contains("frag"));
+        assert!(debug.contains("api.weixin.qq.com"));
     }
 }
